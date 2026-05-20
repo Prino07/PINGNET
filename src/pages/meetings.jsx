@@ -55,6 +55,7 @@ export default function MeetingsPage() {
   const [isParticipantsOpen, setIsParticipantsOpen] = useState(false);
   const [isLogsOpen, setIsLogsOpen] = useState(false);
   const [isMicOn, setIsMicOn] = useState(true);
+  const [isCameraOn, setIsCameraOn] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [selectedPeersForShare, setSelectedPeersForShare] = useState([]);
   const [showSharePicker, setShowSharePicker] = useState(false);
@@ -62,7 +63,9 @@ export default function MeetingsPage() {
   const [pendingInvites, setPendingInvites] = useState([]);
   const [toasts, setToasts] = useState([]);
   const [joinCode, setJoinCode] = useState('');
+  const [cameraStream, setCameraStream] = useState(null);
   const [screenStream, setScreenStream] = useState(null);
+  const [screenAudioMuted, setScreenAudioMuted] = useState(false);
   const [remoteScreens, setRemoteScreens] = useState(new Map());
   const [focusedScreen, setFocusedScreen] = useState(null);
   const [logs, setLogs] = useState([]);
@@ -73,6 +76,7 @@ export default function MeetingsPage() {
   const meetingIdRef = useRef('');
   const isHostRef = useRef(false);
   const participantsRef = useRef([]);
+  const directCallStartedRef = useRef(false);
   const rtcRef = useRef(null); // MeetingRTCManager instance
 
   // Keep refs synced
@@ -91,6 +95,12 @@ export default function MeetingsPage() {
     (allUsers || []).forEach(u => { m[u.id || u.device_id] = u.username || 'User'; });
     return m;
   }, [allUsers]);
+
+  const isFocusedRemoteScreen = focusedScreen && focusedScreen !== 'local' && focusedScreen !== 'camera';
+
+  useEffect(() => {
+    setScreenAudioMuted(false);
+  }, [focusedScreen]);
 
   // ─── Live log listener ─────────────────────────────────────
   useEffect(() => {
@@ -379,8 +389,11 @@ export default function MeetingsPage() {
     rtcRef.current = null;
     setRemoteScreens(new Map());
     setFocusedScreen(null);
+    setCameraStream(null);
     setScreenStream(null);
+    setIsCameraOn(false);
     setIsScreenSharing(false);
+    setScreenAudioMuted(false);
   }, []);
 
   // ─── Create Meeting (Host) ────────────────────────────────
@@ -448,6 +461,13 @@ export default function MeetingsPage() {
     setLogs([]);
     const mgr = initRTC(mid);
     await mgr.acquireAudio();
+    if (invite.call_mode === 'video') {
+      const cam = await mgr.acquireCamera();
+      if (cam) {
+        setCameraStream(cam);
+        setIsCameraOn(true);
+      }
+    }
 
     setParticipants([{ peerId: invite.from, username: peerNameMap[invite.from] || invite.host_name || 'User' }]);
 
@@ -473,7 +493,7 @@ export default function MeetingsPage() {
   const invitePeers = useCallback(async (peerIds) => {
     for (const pid of peerIds) {
       try {
-        await sendMeetingInvite(pid, deviceId, meetingIdRef.current, localUser?.username || 'User');
+        await sendMeetingInvite(pid, deviceId, meetingIdRef.current, localUser?.username || 'User', 'audio');
         meetingLog(`Sent invite → ${pid.slice(0, 8)}`);
       } catch (err) {
         meetingLog(`Invite failed → ${pid.slice(0, 8)}: ${err}`, 'error');
@@ -482,6 +502,48 @@ export default function MeetingsPage() {
     setShowInviteModal(false);
     showToast(`Invited ${peerIds.length} user(s)`, 'success');
   }, [deviceId, localUser, showToast]);
+
+  const startDirectCall = useCallback(async (peerId, mode = 'audio') => {
+    if (!peerId) return;
+    const id = await generateMeetingId();
+    meetingLog(`Starting ${mode} call ${id.slice(0, 8)} to ${peerId.slice(0, 8)}`);
+    setMeetingId(id);
+    meetingIdRef.current = id;
+    setIsHost(true);
+    isHostRef.current = true;
+    setView('meeting');
+    setParticipants([{ peerId, username: peerNameMap[peerId] || 'User' }]);
+    setChatMessages([]);
+    setLogs([]);
+
+    const mgr = initRTC(id);
+    await mgr.acquireAudio();
+
+    if (mode === 'video') {
+      const cam = await mgr.acquireCamera();
+      if (cam) {
+        setCameraStream(cam);
+        setIsCameraOn(true);
+        setFocusedScreen('camera');
+      }
+    }
+
+    try {
+      await sendMeetingInvite(peerId, deviceId, id, localUser?.username || 'User', mode);
+      meetingLog(`Call invite sent to ${peerId.slice(0, 8)}`);
+      showToast(`${mode === 'video' ? 'Video' : 'Audio'} call started`, 'success');
+    } catch (err) {
+      meetingLog(`Call invite failed to ${peerId.slice(0, 8)}: ${err}`, 'error');
+      showToast('Call invite failed', 'error');
+    }
+  }, [deviceId, initRTC, localUser, peerNameMap, showToast]);
+
+  useEffect(() => {
+    const peerId = location.state?.startCallPeerId;
+    if (!peerId || directCallStartedRef.current) return;
+    directCallStartedRef.current = true;
+    startDirectCall(peerId, location.state?.startCallMode || 'audio');
+  }, [location.state, startDirectCall]);
 
   // ─── Leave Meeting ────────────────────────────────────────
   const leaveMeeting = useCallback((silent = false) => {
@@ -505,6 +567,9 @@ export default function MeetingsPage() {
     setIsChatOpen(false);
     setIsParticipantsOpen(false);
     setIsLogsOpen(false);
+    setCameraStream(null);
+    setIsCameraOn(false);
+    setScreenAudioMuted(false);
     setPendingInvites([]);
     showToast('Left the meeting');
   }, [deviceId, cleanupAll, showToast]);
@@ -520,6 +585,33 @@ export default function MeetingsPage() {
   }, [isMicOn]);
 
   // ─── Start Screen Share ───────────────────────────────────
+  const toggleCamera = useCallback(async () => {
+    const mgr = rtcRef.current;
+    if (!mgr) return;
+
+    if (!cameraStream) {
+      const cam = await mgr.acquireCamera();
+      if (cam) {
+        setCameraStream(cam);
+        setIsCameraOn(true);
+        setFocusedScreen(prev => prev || 'camera');
+      }
+      return;
+    }
+
+    const newState = !isCameraOn;
+    mgr.toggleCamera(newState);
+    setIsCameraOn(newState);
+  }, [cameraStream, isCameraOn]);
+
+  const toggleScreenAudio = useCallback(() => {
+    const mgr = rtcRef.current;
+    if (!mgr || !isFocusedRemoteScreen) return;
+    const nextMuted = !screenAudioMuted;
+    mgr.setRemoteAudioMuted(focusedScreen, nextMuted);
+    setScreenAudioMuted(nextMuted);
+  }, [focusedScreen, isFocusedRemoteScreen, screenAudioMuted]);
+
   const startScreenShare = useCallback(async (targetPeerIds = null) => {
     const mgr = rtcRef.current;
     if (!mgr) return;
@@ -692,16 +784,17 @@ export default function MeetingsPage() {
   //  RENDER: Meeting Room
   // ═══════════════════════════════════════════════════════════════
   const allScreens = new Map(remoteScreens);
+  if (cameraStream) allScreens.set('camera', cameraStream);
   if (screenStream) allScreens.set('local', screenStream);
 
   const focusStream = focusedScreen
-    ? (focusedScreen === 'local' ? screenStream : remoteScreens.get(focusedScreen))
+    ? (focusedScreen === 'local' ? screenStream : focusedScreen === 'camera' ? cameraStream : remoteScreens.get(focusedScreen))
     : (allScreens.size > 0 ? allScreens.values().next().value : null);
 
   const focusLabel = focusedScreen
-    ? (focusedScreen === 'local' ? 'You' : (peerNameMap[focusedScreen] || 'User'))
+    ? (focusedScreen === 'local' || focusedScreen === 'camera' ? 'You' : (peerNameMap[focusedScreen] || 'User'))
     : (allScreens.size > 0
-      ? (allScreens.keys().next().value === 'local' ? 'You' : (peerNameMap[allScreens.keys().next().value] || 'User'))
+      ? (allScreens.keys().next().value === 'local' || allScreens.keys().next().value === 'camera' ? 'You' : (peerNameMap[allScreens.keys().next().value] || 'User'))
       : null);
 
   return (
@@ -760,7 +853,17 @@ export default function MeetingsPage() {
         <div className={`mt-stage ${isChatOpen || isParticipantsOpen || isLogsOpen ? 'mt-stage-shrink' : ''}`}>
           {focusStream ? (
             <div className="mt-stage-main">
-              <VideoTile stream={focusStream} label={focusLabel} muted={focusedScreen === 'local'} />
+              <VideoTile stream={focusStream} label={focusLabel} muted />
+              {isFocusedRemoteScreen && (
+                <button
+                  className={`mt-screen-audio-btn ${screenAudioMuted ? 'muted' : ''}`}
+                  onClick={toggleScreenAudio}
+                  title={screenAudioMuted ? 'Unmute shared audio' : 'Mute shared audio'}
+                >
+                  {screenAudioMuted ? <SpeakerOffIcon /> : <SpeakerIcon />}
+                  <span>{screenAudioMuted ? 'Unmute Share Audio' : 'Mute Share Audio'}</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="mt-stage-empty">
@@ -783,7 +886,7 @@ export default function MeetingsPage() {
                   className={`mt-thumb ${(focusedScreen || allScreens.keys().next().value) === pid ? 'mt-thumb-active' : ''}`}
                   onClick={() => setFocusedScreen(pid)}
                 >
-                  <VideoTile stream={stream} label={pid === 'local' ? 'You' : (peerNameMap[pid] || 'User')} muted mini />
+                  <VideoTile stream={stream} label={pid === 'local' || pid === 'camera' ? 'You' : (peerNameMap[pid] || 'User')} muted mini />
                 </button>
               ))}
             </div>
@@ -908,6 +1011,11 @@ export default function MeetingsPage() {
           <button className={`mt-ctrl-btn ${!isMicOn ? 'mt-ctrl-btn-off' : ''}`} onClick={toggleMic} title={isMicOn ? 'Mute' : 'Unmute'}>
             {isMicOn ? <MicIcon /> : <MicOffIcon />}
             <span>{isMicOn ? 'Mute' : 'Unmute'}</span>
+          </button>
+
+          <button className={`mt-ctrl-btn ${!isCameraOn ? 'mt-ctrl-btn-off' : 'mt-ctrl-btn-active'}`} onClick={toggleCamera} title={isCameraOn ? 'Turn camera off' : 'Turn camera on'}>
+            {isCameraOn ? <CameraIcon /> : <CameraOffIcon />}
+            <span>{isCameraOn ? 'Camera On' : 'Camera Off'}</span>
           </button>
 
           <button
@@ -1170,6 +1278,45 @@ function MicOffIcon() {
       <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
       <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2c0 .99-.2 1.93-.57 2.78" />
       <line x1="12" y1="19" x2="12" y2="23" /><line x1="8" y1="23" x2="16" y2="23" />
+    </svg>
+  );
+}
+
+function CameraIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M23 7l-7 5 7 5V7z" />
+      <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+    </svg>
+  );
+}
+
+function CameraOffIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <line x1="1" y1="1" x2="23" y2="23" />
+      <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" />
+      <path d="M10.66 5H14a2 2 0 0 1 2 2v3.34l7-3.34v10l-3.86-1.84" />
+    </svg>
+  );
+}
+
+function SpeakerIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+    </svg>
+  );
+}
+
+function SpeakerOffIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <line x1="1" y1="1" x2="23" y2="23" />
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M16 9.5a5 5 0 0 1 0 5" />
     </svg>
   );
 }

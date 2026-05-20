@@ -497,6 +497,76 @@ pub fn get_last_messages(state: State<AppState>) -> Result<Vec<LastMessageInfo>,
 
 // ============ DISCOVERY COMMANDS ============
 
+fn spawn_discovery_event_forwarder<R: Runtime>(
+    app: AppHandle<R>,
+    discovery: Arc<DiscoveryManager>,
+    db: Arc<Database>,
+    signaling: Arc<SignalingServer>,
+) {
+    std::thread::spawn(move || {
+        let receiver = discovery.get_event_receiver();
+        loop {
+            if !discovery.is_running() {
+                break;
+            }
+            match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(event) => match event {
+                    DiscoveryEvent::PeerDiscovered { ref peer } => {
+                        let _ = db.upsert_peer_as_user(
+                            &peer.device_id,
+                            &peer.username,
+                            Some(&peer.public_key),
+                        );
+                        let _ = db.cache_peer(
+                            &peer.device_id,
+                            &peer.username,
+                            &peer.ip_address,
+                            peer.port,
+                            Some(&peer.public_key),
+                        );
+                        // Auto-register peer in signaling for reliable message delivery.
+                        let _ = signaling.register_peer(
+                            &peer.device_id,
+                            &peer.ip_address,
+                            peer.port,
+                        );
+                        let _ = app.emit("peer-discovered", peer);
+                    }
+                    DiscoveryEvent::PeerUpdated { ref peer } => {
+                        let _ = db.upsert_peer_as_user(
+                            &peer.device_id,
+                            &peer.username,
+                            Some(&peer.public_key),
+                        );
+                        let _ = db.cache_peer(
+                            &peer.device_id,
+                            &peer.username,
+                            &peer.ip_address,
+                            peer.port,
+                            Some(&peer.public_key),
+                        );
+                        let _ = signaling.register_peer(
+                            &peer.device_id,
+                            &peer.ip_address,
+                            peer.port,
+                        );
+                        let _ = app.emit("peer-updated", peer);
+                    }
+                    DiscoveryEvent::PeerLost { device_id } => {
+                        let _ = db.mark_cached_peer_offline(&device_id);
+                        let _ = app.emit(
+                            "peer-lost",
+                            serde_json::json!({ "device_id": device_id }),
+                        );
+                    }
+                },
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub fn start_discovery<R: Runtime>(
     app: AppHandle<R>,
@@ -512,71 +582,12 @@ pub fn start_discovery<R: Runtime>(
         .discovery
         .start(state.device_id.clone(), username, port, public_key)?
     {
-        let discovery = Arc::clone(&state.discovery);
-        let db = Arc::clone(&state.db);
-        let signaling = Arc::clone(&state.signaling);
-        let app_clone = app.clone();
-
-        std::thread::spawn(move || {
-            let receiver = discovery.get_event_receiver();
-            loop {
-                if !discovery.is_running() {
-                    break;
-                }
-                match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
-                    Ok(event) => match event {
-                        DiscoveryEvent::PeerDiscovered { ref peer } => {
-                            let _ = db.upsert_peer_as_user(
-                                &peer.device_id,
-                                &peer.username,
-                                Some(&peer.public_key),
-                            );
-                            let _ = db.cache_peer(
-                                &peer.device_id,
-                                &peer.username,
-                                &peer.ip_address,
-                                peer.port,
-                                Some(&peer.public_key),
-                            );
-                            // Auto-register peer in signaling for reliable message delivery
-                            let _ = signaling.register_peer(
-                                &peer.device_id,
-                                &peer.ip_address,
-                                peer.port,
-                            );
-                            let _ = app_clone.emit("peer-discovered", peer);
-                        }
-                        DiscoveryEvent::PeerUpdated { ref peer } => {
-                            let _ = db.upsert_peer_as_user(
-                                &peer.device_id,
-                                &peer.username,
-                                Some(&peer.public_key),
-                            );
-                            let _ = db.cache_peer(
-                                &peer.device_id,
-                                &peer.username,
-                                &peer.ip_address,
-                                peer.port,
-                                Some(&peer.public_key),
-                            );
-                            let _ = signaling.register_peer(
-                                &peer.device_id,
-                                &peer.ip_address,
-                                peer.port,
-                            );
-                            let _ = app_clone.emit("peer-updated", peer);
-                        }
-                        DiscoveryEvent::PeerLost { device_id } => {
-                            let _ = db.mark_cached_peer_offline(&device_id);
-                            let _ = app_clone
-                                .emit("peer-lost", serde_json::json!({ "device_id": device_id }));
-                        }
-                    },
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
+        spawn_discovery_event_forwarder(
+            app,
+            Arc::clone(&state.discovery),
+            Arc::clone(&state.db),
+            Arc::clone(&state.signaling),
+        );
     }
     Ok(())
 }
@@ -1235,7 +1246,8 @@ pub fn is_window_visible<R: Runtime>(app: AppHandle<R>) -> bool {
 }
 
 #[tauri::command]
-pub fn restart_discovery(
+pub fn restart_discovery<R: Runtime>(
+    app: AppHandle<R>,
     state: State<AppState>,
     username: String,
     port: u16,
@@ -1246,9 +1258,17 @@ pub fn restart_discovery(
         .crypto
         .get_public_key()
         .ok_or("Public key not initialized")?;
-    state
+    if state
         .discovery
-        .start(state.device_id.clone(), username, port, pk)?;
+        .start(state.device_id.clone(), username, port, pk)?
+    {
+        spawn_discovery_event_forwarder(
+            app,
+            Arc::clone(&state.discovery),
+            Arc::clone(&state.db),
+            Arc::clone(&state.signaling),
+        );
+    }
     Ok(())
 }
 

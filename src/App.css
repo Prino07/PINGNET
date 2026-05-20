@@ -3593,6 +3593,34 @@ body {
 }
 
 /* ── Thumbnail Strip ──────────────────────────────── */
+.mt-screen-audio-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+
+.mt-screen-audio-btn:hover {
+  background: rgba(30, 41, 59, 0.9);
+}
+
+.mt-screen-audio-btn.muted {
+  background: rgba(127, 29, 29, 0.82);
+}
+
 .mt-thumbstrip {
   display: flex;
   gap: 8px;

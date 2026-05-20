@@ -36,6 +36,7 @@ export default class MeetingRTCManager {
 
     // Local streams
     this.localAudioStream = null;
+    this.localCameraStream = null;
     this.localScreenStream = null;
 
     // ── Event callbacks (set by the component) ───────────────
@@ -142,6 +143,11 @@ export default class MeetingRTCManager {
       });
     }
     // Attach local screen
+    if (this.localCameraStream) {
+      this.localCameraStream.getTracks().forEach(t => {
+        try { pc.addTrack(t, this.localCameraStream); } catch { }
+      });
+    }
     if (this.localScreenStream) {
       this.localScreenStream.getTracks().forEach(t => {
         try { pc.addTrack(t, this.localScreenStream); } catch { }
@@ -181,6 +187,11 @@ export default class MeetingRTCManager {
     }
     audio.srcObject = stream;
     audio.play().catch(() => { });
+  }
+
+  setRemoteAudioMuted(peerId, muted) {
+    const audio = this.audioElements.get(peerId);
+    if (audio) audio.muted = muted;
   }
 
   // ─── ICE candidate queueing ───────────────────────────────
@@ -298,10 +309,52 @@ export default class MeetingRTCManager {
     }
   }
 
+  async acquireCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      this.localCameraStream = stream;
+      this._log('Camera acquired');
+      await this._addStreamToPeers(stream);
+      return stream;
+    } catch (err) {
+      this._log(`Camera error: ${err}`, 'error');
+      return null;
+    }
+  }
+
+  releaseCamera() {
+    if (this.localCameraStream) {
+      this.localCameraStream.getTracks().forEach(t => t.stop());
+      this.localCameraStream = null;
+    }
+  }
+
+  toggleCamera(enabled) {
+    if (this.localCameraStream) {
+      this.localCameraStream.getVideoTracks().forEach(t => { t.enabled = enabled; });
+      this._log(`Camera ${enabled ? 'enabled' : 'muted'}`);
+    }
+  }
+
   toggleMic(enabled) {
     if (this.localAudioStream) {
       this.localAudioStream.getAudioTracks().forEach(t => { t.enabled = enabled; });
       this._log(`Mic ${enabled ? 'unmuted' : 'muted'}`);
+    }
+  }
+
+  async _addStreamToPeers(stream) {
+    for (const [pid, pc] of this.peerConnections) {
+      stream.getTracks().forEach(t => {
+        try { pc.addTrack(t, stream); } catch { }
+      });
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await sendMeetingOffer(pid, this.deviceId, this.meetingId, offer.sdp);
+      } catch (err) {
+        this._log(`Renegotiate stream failed [${pid.slice(0, 8)}]: ${err}`, 'error');
+      }
     }
   }
 
@@ -313,7 +366,7 @@ export default class MeetingRTCManager {
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: { cursor: 'always', displaySurface: 'monitor', frameRate: 30 },
-        audio: false,
+        audio: true,
       });
       this.localScreenStream = stream;
       this._log('Screen sharing started');
@@ -358,16 +411,17 @@ export default class MeetingRTCManager {
   }
 
   stopScreenShare(targetPeerIds) {
+    const screenTracks = new Set(this.localScreenStream?.getTracks() || []);
     if (this.localScreenStream) {
       this.localScreenStream.getTracks().forEach(t => t.stop());
       this.localScreenStream = null;
     }
 
-    // Remove video senders from all peer connections
+    // Remove only the screen-share senders so camera/mic tracks stay in the call.
     for (const [, pc] of this.peerConnections) {
       const senders = pc.getSenders();
       senders.forEach(s => {
-        if (s.track?.kind === 'video') {
+        if (s.track && screenTracks.has(s.track)) {
           try { pc.removeTrack(s); } catch { }
         }
       });
@@ -419,6 +473,7 @@ export default class MeetingRTCManager {
     this._destroyed = true;
     this._log('Destroying MeetingRTCManager');
     this.releaseAudio();
+    this.releaseCamera();
     if (this.localScreenStream) {
       this.localScreenStream.getTracks().forEach(t => t.stop());
       this.localScreenStream = null;
@@ -452,6 +507,7 @@ export default class MeetingRTCManager {
       peerCount: this.peerConnections.size,
       dataChannels: this.dataChannels.size,
       hasLocalAudio: !!this.localAudioStream,
+      hasLocalCamera: !!this.localCameraStream,
       hasLocalScreen: !!this.localScreenStream,
       connections: conns,
     };
